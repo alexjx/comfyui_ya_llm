@@ -9,12 +9,10 @@ function installReplacePanel(node, widget) {
   const textarea = widget.element;
   let overlay;
   let controller;
-  let originalPadding;
 
   const cleanup = () => {
     controller?.abort();
     overlay?.remove();
-    if (originalPadding !== undefined) textarea.style.paddingRight = originalPadding;
     overlay = null;
     controller = null;
   };
@@ -140,8 +138,6 @@ function installReplacePanel(node, widget) {
       }
     }, { signal });
 
-    originalPadding = textarea.style.paddingRight;
-    textarea.style.paddingRight = "96px";
     host.appendChild(overlay);
     update();
   };
