@@ -1,6 +1,7 @@
 import base64
 import gc
 import logging
+import re
 import time
 from io import BytesIO
 
@@ -246,18 +247,17 @@ class OllamaGenerate:
                 )
                 break
 
+        # Some models omit the opening tag for their initial reasoning block.
+        think_end = full_response.find("</think>")
+        if think_end != -1 and "<think>" not in full_response[:think_end]:
+            full_response = "<think>" + full_response
+
         if not keep_reason:
-            # remove thinking phase: content between </think> and </think> tags
-            think_start = full_response.find("</think>")
-            if think_start != -1:
-                think_end = full_response.find("</think>", think_start)
-                if think_end != -1:
-                    full_response = (
-                        full_response[:think_start]
-                        + full_response[think_end + len("</think>") :]
-                    ).strip()
+            full_response = re.sub(
+                r"<think>.*?</think>", "", full_response, flags=re.DOTALL
+            )
         elif full_reasoning:
-            full_response = f"</think>{full_reasoning}</think>\n{full_response}"
+            full_response = f"<think>{full_reasoning}</think>\n{full_response}"
 
         full_response = full_response.strip()
         assert len(full_response) > 0, "Response is empty"
