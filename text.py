@@ -1,7 +1,18 @@
-import jinja2
+import random
 import re
-from typing import Optional, Tuple
 from datetime import datetime
+from typing import Optional, Tuple
+
+import jinja2
+
+
+@jinja2.pass_context
+def _template_error(context, message: str):
+    """Stop rendering with a message formatted using the active template context."""
+    formatted_message = context.environment.from_string(str(message)).render(
+        context.get_all()
+    )
+    raise ValueError(formatted_message)
 
 
 def _extract_char_index(error_message: str) -> Optional[int]:
@@ -104,13 +115,55 @@ def _format_template_syntax_error(
 
 
 class TextTemplate:
+    DESCRIPTION = """Render Jinja2 templates using connected inputs such as `input_1`.
+Supports conditions, loops, filters, and recursive rendering (up to 10 passes).
+
+### Custom functions and filters
+
+- `now()`: current local date and time. Example: `{{ now().strftime('%Y-%m-%d') }}`.
+- `randint(a, b)`: random integer including both bounds.
+  Example: `{{ randint(1, 100) }}`.
+- `random`: Python's random module, for example `{{ random.randint(1, 100) }}`
+  or `{{ random.choice(['red', 'blue']) }}`.
+- Jinja's built-in `random` filter chooses an item:
+  `{{ range(1, 101) | random }}` also gives an integer from 1 through 100.
+  Random values are generated when the node executes; unchanged inputs may
+  reuse ComfyUI's cached output.
+- `bool(value)`: convert a value to True or False. Example: `{{ bool(input_1) }}`.
+  Empty strings, zero, and empty lists are False; nonempty strings (including
+  `"false"`) are True.
+- `value | boolean`: filter equivalent of `bool(value)`.
+  Example: `{{ input_1 | boolean }}`.
+- `error(message)`: stop the node with a custom error. The message is rendered
+  once as a Jinja2 template using the current variables.
+  Example: `{{ error("Invalid value: {{ input_1 }}") }}`.
+  For loop or macro arguments, format the message directly:
+  `{{ error("Invalid item: " ~ item) }}`.
+
+Example validation:
+```jinja2
+{% if not input_1 %}
+{{ error("Missing prompt for {{ input_2 }}") }}
+{% endif %}
+```
+"""
+
     @classmethod
     def INPUT_TYPES(s):
         return {
             "required": {
                 "template": (
                     "STRING",
-                    {"multiline": True, "default": "{{input_1}}"},
+                    {
+                        "multiline": True,
+                        "default": "{{input_1}}",
+                        "tooltip": (
+                            "Jinja2 template with connected inputs. Helpers: now(), "
+                            "bool(value), error(message), randint(a, b), random, "
+                            "and the boolean filter. "
+                            "See node help for examples."
+                        ),
+                    },
                 ),
             },
             "optional": {},
@@ -168,6 +221,9 @@ class TextTemplate:
             # Add utility functions
             template_str.globals["now"] = lambda: datetime.now()
             template_str.globals["bool"] = bool
+            template_str.globals["error"] = _template_error
+            template_str.globals["random"] = random
+            template_str.globals["randint"] = random.randint
 
             try:
                 current_text = template_str.render()

@@ -212,6 +212,8 @@ Powerful Jinja2 template rendering with unlimited dynamic inputs.
 - Recursive template rendering (up to 10 iterations)
 - Type-aware: handles strings, numbers, lists, dicts, booleans
 - Built-in `now()` function for datetime formatting
+- Built-in `error(message)` function to stop the node with a formatted error message
+- `randint(a, b)` and Python's `random` module for random values
 - Helpful error messages with available variables
 - Auto-numbering of connected inputs
 
@@ -239,7 +241,32 @@ Custom format: {{now().strftime('%B %d, %Y at %I:%M %p')}}
 
 # Using datetime in prompts
 Photo taken on {{now().strftime('%B %d, %Y')}}, {{input_1}}
+
+# Stop the node when an input is invalid
+{% if not input_1 %}
+{{ error("Missing prompt for {{ input_2 }}") }}
+{% endif %}
 ```
+
+`error(message)` renders the message as a Jinja2 template once using the current
+variables, then raises a `ValueError` containing that message. You can also pass
+an already formatted expression, such as `{{ error("Invalid value: " ~ input_1) }}`.
+For loop or macro arguments, format the expression directly, for example
+`{{ error("Invalid item: " ~ item) }}` inside a loop.
+
+**Random values:**
+```jinja2
+{{ randint(1, 100) }}
+{{ random.randint(1, 100) }}
+{{ random.choice(['red', 'green', 'blue']) }}
+{{ range(1, 101) | random }}
+```
+
+`randint(a, b)` includes both endpoints. Jinja already provides a
+[`random` filter](https://jinja.palletsprojects.com/en/stable/templates/#jinja-filters.random)
+that selects an item from a sequence; `range(1, 101)` covers integers 1 through 100.
+The module and filter can be used together. Random values are generated when the
+node executes; ComfyUI may reuse cached output when inputs are unchanged.
 
 **Common datetime format codes:**
 - `%Y` - Year with century (2024)
