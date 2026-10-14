@@ -96,6 +96,54 @@ async def get_models_endpoint(request):
         return web.json_response(models)
 
 
+class _ThinkingConsole:
+    """Stream text immediately, retaining only possible split tag prefixes."""
+
+    def __init__(self, thinking):
+        self.pending = ""
+        # Missing opening tags cannot be detected ahead of time. Use the
+        # requested mode until an explicit tag or separate thinking says more.
+        self.reasoning = bool(thinking)
+
+    def _write(self, text, reasoning):
+        if text:
+            color = 33 if reasoning else 32
+            print(f"\033[{color}m{text}\033[0m", end="", flush=True)
+
+    def write_reasoning(self, text):
+        if text:
+            self._write(text, True)
+            # A separate thinking field establishes that response is the answer.
+            self.reasoning = False
+
+    def write_response(self, text):
+        self.pending += text
+        while self.pending:
+            tag = re.search(r"<think>|</think>", self.pending)
+            if tag:
+                opening = tag.group() == "<think>"
+                self._write(self.pending[:tag.start()], self.reasoning)
+                self._write(tag.group(), True)
+                self.reasoning = opening
+                self.pending = self.pending[tag.end():]
+            else:
+                # Retain a possible tag prefix when a tag spans chunks.
+                suffix_length = 0
+                for length in range(1, min(len(self.pending), len("</think>") - 1) + 1):
+                    suffix = self.pending[-length:]
+                    if "<think>".startswith(suffix) or "</think>".startswith(suffix):
+                        suffix_length = length
+                end = len(self.pending) - suffix_length
+                self._write(self.pending[:end], self.reasoning)
+                self.pending = self.pending[end:]
+                return
+
+    def finish(self):
+        self._write(self.pending, self.reasoning)
+        self.pending = ""
+        print()
+
+
 class OllamaGenerate:
     @classmethod
     def INPUT_TYPES(s):
@@ -231,21 +279,24 @@ class OllamaGenerate:
         )
 
         # Process the stream and log to console
+        console = _ThinkingConsole(thinking)
         for chunk in stream:
             if "thinking" in chunk:
                 think_text = chunk["thinking"]
-                print(f"\033[33m{think_text}\033[0m", end="", flush=True)
+                console.write_reasoning(think_text)
                 full_reasoning += think_text
             if "response" in chunk:
                 response_text = chunk["response"]
-                print(f"\033[32m{response_text}\033[0m", end="", flush=True)
+                console.write_response(response_text)
                 full_response += response_text
             if "done" in chunk and chunk["done"]:
-                print()  # New line after completion
+                console.finish()
                 logging.info(
                     f"Generated: prompt {chunk.get('prompt_eval_count', 0)} token - response {chunk.get('eval_count', 0)} tokens in {chunk.get('total_duration', 0) / (10**9):.2f}s ({chunk.get('eval_count', 0) / chunk.get('eval_duration', 1) * (10**9):.2f} tokens/s)"
                 )
                 break
+        else:
+            console.finish()
 
         # Some models omit the opening tag for their initial reasoning block.
         think_end = full_response.find("</think>")
