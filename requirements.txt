@@ -1,5 +1,5 @@
 openai>=1.40.1
-ollama
+ollama>=0.6.3,<0.7
 pillow
 numpy
 jinja2

@@ -100,6 +100,80 @@ Generate images using GPT vision models with prompt and reference image support.
 
 ### Ollama Nodes
 
+#### Ollama Decision
+
+Use **Ollama Decision** (`yaOllamaDecision`) to choose the next workflow step
+through Ollama's dedicated `/v1/systemone` API. This is a decision-model API,
+separate from chat and structured JSON generation.
+
+Requires **Ollama server 0.35+**, **Python package `ollama>=0.6.3,<0.7`**, and a
+decision-capable model such as `nimble`, `tev1`, or `clef-flash:9b`. Enter the
+installed model's name in the node. Ordinary chat models do not support this API.
+Clef Flash requires server 0.35.1 or newer.
+Upgrade the Python package in the environment used to launch ComfyUI, then restart:
+
+```bash
+uv pip install --python /path/to/ComfyUI/.venv/bin/python 'ollama>=0.6.3,<0.7'
+ollama pull clef-flash:9b
+```
+
+The Ollama server is a separate installation; upgrading the Python package does
+not upgrade it. If the server reports an obsolete model format, pull that model
+again as instructed by the error.
+
+**Inputs:**
+
+- `state`: text describing the current situation, such as an upstream caption or evaluation.
+- `images` (optional): an image or batch for a vision-capable decision model, such as
+  Clef Flash or `pplx-decider`. Images share one decision and retain batch order;
+  this does not emit a separate result per image. Nonempty `state` text is still required.
+- `prompt`: the question or decision rule.
+- `mode`: `choice`, `noul` (yes/no probability), or `score`.
+- `criteria`: JSON object for choice, ordered JSON array for score; ignored for noul.
+- `url`, `model`: Ollama server address and installed decision model name.
+- `cutoff`: comparison cutoff for the numeric output, inclusive (`value >= cutoff`).
+- `timeout`: request timeout in seconds (default 120).
+- `keep`: model residency in seconds (default 0); 0 unloads after the request, -1 keeps it loaded.
+
+| Mode | Example criteria | `value` | Threshold range |
+| --- | --- | --- | --- |
+| `choice` | `{"process":"Needs processing","skip":"Already satisfactory"}` | Probability of the chosen label | 0–1 |
+| `noul` | Ignored | Probability that the answer is true | 0–1 |
+| `score` | `["Poor","Acceptable","Excellent"]` | Expected zero-based level; may be fractional | 0 to number of levels minus 1 |
+
+Choice requires 2–26 labels; score requires 2–10 levels in ascending order.
+For example, a three-level score can be 1.7; it is **not** normalized to 0–1.
+
+**Outputs:** `choice` (label), `index` (zero-based JSON insertion order),
+`value` (FLOAT), `pass` (BOOLEAN), and `json` (complete answer,
+probabilities, confidence, and token usage). Outside choice mode, `choice` is empty
+and `index` is -1. API confidence measures concentration of the option
+probabilities; it is not a guarantee of correctness.
+
+**Example: conditionally enhance an image.** Connect the image to `images`, set
+`state` to “Evaluate this image for enhancement,” choose a vision-capable decision
+model and `noul`, and ask “Is this image blurry or lacking detail?”
+Set the cutoff to 0.7 and connect `pass` to the `switch` input of
+ComfyUI's **If/Else Switch**. Connect the enhanced image to `on_true` and the
+original to `on_false`. The switch's lazy inputs let ComfyUI evaluate only the
+selected branch, provided the other branch is not independently required by
+another output. For multiway routing, use `choice` or `index` with a
+compatible switch; check whether it expects zero-based or one-based indices.
+In choice mode the cutoff checks the winning probability, not which label won.
+
+The server API supports images, but Python SDK 0.6.3 lacks the `images` argument.
+For image requests, this node applies a compatibility patch to its own client
+instance, retaining SDK authentication, HTTP handling, and typed response parsing.
+It leaves native image support untouched when available and never patches the
+global Ollama client class. The temporary shim uses the SDK's private `_request`
+method, covered by compatibility tests. Nimble and Tev1 remain text-only models.
+Decisions are non-streaming, and identical node inputs may be reused by ComfyUI's normal cache.
+Invalid configuration or responses stop execution instead of choosing a fallback.
+
+Sources: [Ollama decision guide](https://docs.ollama.com/capabilities/decision),
+[API reference](https://docs.ollama.com/api/systemone), and
+[released SDK 0.6.3](https://github.com/ollama/ollama-python/blob/v0.6.3/ollama/_client.py).
+
 #### Ollama Generate
 
 Generate text with local Ollama models, supporting vision and thinking modes.
