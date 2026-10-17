@@ -33,8 +33,8 @@ app.registerExtension({
   name: "Comfy.yallmNode",
   
   async beforeRegisterNodeDef(nodeType, nodeData, app) {
-    // Handle OllamaChat and OllamaGenerate nodes
-    if (["yaOllamaChat", "yaOllamaGenerate", "yaSEGSCaptioner", "yaSEGSCaptionerV2"].includes(nodeType?.prototype.comfyClass)) {
+    // Populate model dropdowns for Ollama nodes.
+    if (["yaOllamaChat", "yaOllamaGenerate", "yaOllamaDecision", "yaSEGSCaptioner", "yaSEGSCaptionerV2"].includes(nodeType?.prototype.comfyClass)) {
       const originalNodeCreated = nodeType.prototype.onNodeCreated;
 
       nodeType.prototype.onNodeCreated = async function () {

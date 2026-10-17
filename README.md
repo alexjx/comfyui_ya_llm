@@ -107,8 +107,9 @@ through Ollama's dedicated `/v1/systemone` API. This is a decision-model API,
 separate from chat and structured JSON generation.
 
 Requires **Ollama server 0.35+**, **Python package `ollama>=0.6.3,<0.7`**, and a
-decision-capable model such as `nimble`, `tev1`, or `clef-flash:9b`. Enter the
-installed model's name in the node. Ordinary chat models do not support this API.
+decision-capable model such as `nimble`, `tev1`, or `clef-flash:9b`. Select an
+installed decision model from the dropdown, populated from the configured Ollama
+server. Ordinary chat models do not support this API.
 Clef Flash requires server 0.35.1 or newer.
 Upgrade the Python package in the environment used to launch ComfyUI, then restart:
 

@@ -755,7 +755,7 @@ Identical inputs can be cached by ComfyUI.
                     },
                 ),
                 "url": ("STRING", {"default": "http://127.0.0.1:11434"}),
-                "model": ("STRING", {"default": "clef-flash:9b"}),
+                "model": ((), {}),
                 "cutoff": (
                     "FLOAT",
                     {"default": 0.5, "min": 0, "max": 9, "step": 0.01},
