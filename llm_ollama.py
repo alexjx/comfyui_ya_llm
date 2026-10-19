@@ -947,7 +947,13 @@ Identical inputs can be cached by ComfyUI.
         else:
             value = answer.score
         value = self._number(value, maximum, "Decision value")
-        return choice, index, value, value >= cutoff, response.model_dump_json()
+        passed = value >= cutoff
+        print(
+            f"\033[32mOllama Decision ({mode}): model={model!r}, choice={choice!r}, "
+            f"index={index}, value={value:.4f}, passed={passed}\033[0m",
+            flush=True,
+        )
+        return choice, index, value, passed, response.model_dump_json()
 
 
 NODE_CLASS_MAPPINGS = {
