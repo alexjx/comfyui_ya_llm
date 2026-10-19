@@ -15,81 +15,83 @@ const fetchModels = async (url) => {
     if (response.ok) {
       const models = await response.json();
       console.debug("yallmNodes: Fetched models:", models);
+      if (!Array.isArray(models) || !models.every((model) => typeof model === "string")) {
+        throw new Error("Invalid model list");
+      }
       return models;
     } else {
       console.error(`yallmNodes: Failed to fetch models: ${response.status}`);
-      return [];
+      return null;
     }
   } catch (error) {
     console.error(`yallmNodes: Error fetching models`, error);
-    return [];
+    return null;
   }
 };
 
-// array of registered nodes
-const registeredNodes = {};
+// Live nodes, including nodes inside subgraphs.
+const registeredNodes = new Map();
 
 app.registerExtension({
   name: "Comfy.yallmNode",
+
+  async refreshComboInNodes() {
+    // ComfyUI resets combo options from node definitions before this hook.
+    await Promise.all([...registeredNodes.values()].map((refresh) => refresh()));
+  },
   
   async beforeRegisterNodeDef(nodeType, nodeData, app) {
     // Populate model dropdowns for Ollama nodes.
     if (["yaOllamaChat", "yaOllamaGenerate", "yaOllamaDecision", "yaSEGSCaptioner", "yaSEGSCaptionerV2"].includes(nodeType?.prototype.comfyClass)) {
       const originalNodeCreated = nodeType.prototype.onNodeCreated;
-
-      nodeType.prototype.onNodeCreated = async function () {
-        if (originalNodeCreated) {
-          originalNodeCreated.apply(this, arguments);
-        }
-
+      nodeType.prototype.onNodeCreated = function () {
+        const result = originalNodeCreated?.apply(this, arguments);
         const urlWidget = this.widgets.find((w) => w.name === "url");
         const modelWidget = this.widgets.find((w) => w.name === "model");
+        if (!urlWidget || !modelWidget) return result;
 
+        let revision = 0;
+        let removed = false;
+        let lastModels = [...modelWidget.options.values];
         const updateModels = async () => {
+          const request = ++revision;
           const url = urlWidget.value;
-          const prevValue = modelWidget.value;
-
           const models = await fetchModels(url);
+          if (removed || request !== revision || url !== urlWidget.value) return;
 
-          // Update modelWidget options
-          modelWidget.options.values = models;
-          console.debug("Updated modelWidget.options.values:", modelWidget.options.values);
-
-          // Only change the value if the previous model is not in the new list
-          if (models.includes(prevValue)) {
-            modelWidget.value = prevValue; // Keep the current model
-          } else if (models.length > 0) {
-            modelWidget.value = models[0]; // Set first as default only if current model doesn't exist
-          } else {
-            modelWidget.value = ''; // Clear if no models available
+          // A failed refresh must not discard the last usable list or selection.
+          if (models !== null) lastModels = models;
+          modelWidget.options.values = [...lastModels];
+          if (models !== null && !models.includes(modelWidget.value)) {
+            modelWidget.value = models[0] ?? "";
           }
-
-          console.debug("Updated modelWidget.value:", modelWidget.value);
+          this.graph?.setDirtyCanvas(true);
         };
+        registeredNodes.set(this, updateModels);
 
-        urlWidget.callback = updateModels;
+        const callback = urlWidget.callback;
+        urlWidget.callback = function () {
+          callback?.apply(this, arguments);
+          return updateModels();
+        };
+        this.addWidget("button", "Refresh models", null, updateModels, { serialize: false });
 
-        const dummy = async () => {
-          // calling async method will update the widgets with actual value from the browser and not the default from Node definition.
-        }
-
-        // Initial update
-        await dummy(); // this will cause the widgets to obtain the actual value from web page.
-        await updateModels();
-
-        // save the updateModels method for refreshing the models later.
-        if (!registeredNodes[nodeType.comfyClass]) {
-          registeredNodes[nodeType.comfyClass] = [];
-        }
-        registeredNodes[nodeType.comfyClass].push(updateModels);
+        // Configuration restores saved widget values after node creation.
+        const onConfigure = this.onConfigure;
+        this.onConfigure = function () {
+          const result = onConfigure?.apply(this, arguments);
+          void updateModels();
+          return result;
+        };
+        const onRemoved = this.onRemoved;
+        this.onRemoved = function () {
+          removed = true;
+          registeredNodes.delete(this);
+          return onRemoved?.apply(this, arguments);
+        };
+        queueMicrotask(() => { if (!removed) void updateModels(); });
+        return result;
       };
-
-      // refresh the existing nodes
-      if (registeredNodes[nodeType.comfyClass]) {
-        for (const updateModels of registeredNodes[nodeType.comfyClass]) {
-          await updateModels();
-        }
-      }
     }
 
     // Handle TextTemplate and ImageLister nodes - dynamic inputs
