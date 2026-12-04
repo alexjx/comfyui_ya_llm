@@ -4,7 +4,7 @@ import ast
 import base64
 import inspect
 import json
-import math
+import runpy
 import types
 import unittest
 from io import BytesIO
@@ -51,6 +51,7 @@ class OllamaDecisionTests(unittest.TestCase):
 
         self.clear = Mock()
         self.unload = Mock()
+        decision = runpy.run_path(str(SOURCE.with_name("decision.py")))
         namespace = {
             "ollama": types.SimpleNamespace(
                 Client=Client,
@@ -64,8 +65,8 @@ class OllamaDecisionTests(unittest.TestCase):
             "base64": base64,
             "BytesIO": BytesIO,
             "Image": Image,
-            "json": json,
-            "math": math,
+            "decision_question": decision["decision_question"],
+            "decision_values": decision["decision_values"],
             "clear_memory_for_ollama": self.clear,
             "wait_for_model_unload": self.unload,
         }

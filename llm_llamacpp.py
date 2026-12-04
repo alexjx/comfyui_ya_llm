@@ -1,251 +1,391 @@
+import atexit
 import base64
-import gc
-import importlib
+import json
 import logging
 import os
-import sys
-import traceback
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+from contextlib import contextmanager
 from io import BytesIO
-
-import numpy as np
-import torch
-from PIL import Image
-from llama_cpp import Llama, llama_cpp
-from llama_cpp.llama_chat_format import (
-    Llava15ChatHandler,
-    Llava16ChatHandler,
-    Qwen25VLChatHandler,
-)
 
 import comfy.model_management
 import folder_paths
+import numpy as np
+import requests
+from PIL import Image
 
-# Set the logging level for httpx and httpcore to WARNING or ERROR
-logging.getLogger("httpx").setLevel(logging.WARNING)
-logging.getLogger("httpcore").setLevel(logging.WARNING)
+from .llm_ollama import _ThinkingConsole
 
-# Create logger for this module
 logger = logging.getLogger(__name__)
 
-# Llamacpp Module - Using fixed llama-cpp-python fork with Qwen3-VL support
-
-# Register LLM folder if not already registered
 llm_dir = os.path.join(folder_paths.models_dir, "LLM")
-if not os.path.exists(llm_dir):
-    os.makedirs(llm_dir, exist_ok=True)
+os.makedirs(llm_dir, exist_ok=True)
 folder_paths.add_model_folder_path("LLM", llm_dir)
 
-# Global model cache
-_model_cache = {}
+_server = None
+_server_lock = threading.Lock()
+THINKING_OPTIONS = ["ON", "OFF", "HIGH", "MEDIUM", "LOW", "NONE"]
+UNLOAD_MODEL_OPTIONS = {
+    "default": True,
+    "tooltip": "Release VRAM before returning. Turn off to retain the model for reuse.",
+}
+DRAFT_TOKENS_OPTIONS = {
+    "default": 0,
+    "min": 0,
+    "max": 32,
+    "tooltip": "Draft tokens to verify per step using the GGUF's built-in MTP head. 0 disables draft decoding.",
+}
 
 
-def check_cuda_availability():
-    """Check if llama-cpp-python was compiled with CUDA support"""
-    try:
-        # Check if CUDA backend is available
-        has_cuda = (
-            hasattr(llama_cpp, "llama_supports_gpu_offload")
-            and llama_cpp.llama_supports_gpu_offload()
-        )
-        return has_cuda
-    except Exception as e:
-        logger.warning(f"Could not check CUDA availability: {e}")
-        return False
+class LlamaRequestError(RuntimeError):
+    pass
 
 
-# Check CUDA availability at module level
-_CUDA_AVAILABLE = check_cuda_availability()
-if not _CUDA_AVAILABLE:
-    logger.warning(
-        "llama-cpp-python was not compiled with CUDA support. "
-        "GPU acceleration will be disabled. "
-        "Install with: uv pip install llama-cpp-python --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cu121"
-    )
-else:
-    logger.info("llama-cpp-python CUDA support detected")
-
-
-def clear_memory_for_llamacpp():
-    """
-    Aggressively clear ComfyUI and PyTorch memory before invoking llama.cpp.
-    This is useful when llama.cpp runs on the same machine and may need GPU memory.
-    """
-    # Unload all ComfyUI models
-    comfy.model_management.unload_all_models()
-
-    # Force Python garbage collection
-    gc.collect()
-
-    # Clear PyTorch CUDA cache if available
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
+def resolve_saved_unload_model(unload_model, keep_alive):
+    if keep_alive is None or keep_alive == -2:
+        return unload_model
+    return keep_alive != -1
 
 
 def get_gguf_models():
-    """Get list of GGUF model files from models/LLM directory"""
-    try:
-        files = folder_paths.get_filename_list("LLM")
-        # Filter for .gguf files only
-        gguf_files = [f for f in files if f.lower().endswith(".gguf")]
-        return gguf_files if gguf_files else ["(no models found)"]
-    except Exception as e:
-        logger.error(f"Error listing GGUF models: {e}")
-        return ["(no models found)"]
+    files = folder_paths.get_filename_list("LLM")
+    return [
+        f
+        for f in files
+        if f.lower().endswith(".gguf") and "mmproj" not in os.path.basename(f).lower()
+    ] or ["(no models found)"]
 
 
 def get_mmproj_models():
-    """Get list of mmproj (CLIP) files for vision models"""
-    try:
-        files = folder_paths.get_filename_list("LLM")
-        # Filter for mmproj files (various naming patterns)
-        mmproj_files = [
-            f for f in files if "mmproj" in f.lower() and f.lower().endswith(".gguf")
-        ]
-        return ["(none)"] + mmproj_files
-    except Exception as e:
-        logger.error(f"Error listing mmproj models: {e}")
-        return ["(none)"]
+    files = folder_paths.get_filename_list("LLM")
+    return ["(none)"] + [
+        f
+        for f in files
+        if f.lower().endswith(".gguf") and "mmproj" in os.path.basename(f).lower()
+    ]
 
 
 def convert_image_to_data_url(img_tensor):
-    """Convert ComfyUI IMAGE tensor to data URL for llama.cpp"""
-    # img_tensor shape: [H, W, C], range [0, 1]
-    img_data = 255.0 * img_tensor.cpu().numpy()
+    if not isinstance(img_tensor, np.ndarray):
+        img_tensor = img_tensor.detach().cpu().numpy()
+    if img_tensor.ndim == 3 and img_tensor.shape[-1] == 1:
+        img_tensor = img_tensor[..., 0]
+    img_data = 255.0 * img_tensor
     img = Image.fromarray(np.clip(img_data, 0, 255).astype(np.uint8))
-
-    buffer = BytesIO()
-    img.save(buffer, format="PNG")
-    img_base64 = base64.b64encode(buffer.getvalue()).decode("utf-8")
-
-    return f"data:image/png;base64,{img_base64}"
-
-
-def get_or_load_model(model_path, n_ctx, n_gpu_layers, projector_path, has_images):
-    """Get model from cache or load it"""
-    cache_key = f"{model_path}_{n_ctx}_{n_gpu_layers}_{projector_path}"
-
-    if cache_key in _model_cache:
-        logger.info(f"Reusing cached model: {os.path.basename(model_path)}")
-        return _model_cache[cache_key]
-
-    # Convert to absolute path if needed
-    model_path = os.path.abspath(model_path)
-    if projector_path:
-        projector_path = os.path.abspath(projector_path)
-
-    logger.info(f"Loading model: {os.path.basename(model_path)}")
-
-    # Warn if GPU requested but CUDA not available
-    if n_gpu_layers != 0 and not _CUDA_AVAILABLE:
-        logger.warning(
-            f"GPU layers requested (n_gpu_layers={n_gpu_layers}) but CUDA not available. "
-            f"Falling back to CPU. Install llama-cpp-python with CUDA support for GPU acceleration."
+    with BytesIO() as buffer:
+        img.save(buffer, format="PNG")
+        return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode(
+            "ascii"
         )
-        n_gpu_layers = 0  # Force CPU
 
-    # Prepare kwargs
-    kwargs = {
-        "model_path": model_path,
-        "n_ctx": n_ctx,
-        "n_gpu_layers": n_gpu_layers,
-        "verbose": False,
-    }
 
-    # Vision support
-    if projector_path:
-        if not os.path.exists(projector_path):
-            error_msg = f"Projector model not found: {projector_path}"
-            logger.error(error_msg)
-            raise RuntimeError(error_msg)
+def _normalize_reasoning(text):
+    first_close = text.find("</think>")
+    if first_close != -1 and "<think>" not in text[:first_close]:
+        return "<think>" + text
+    return text
 
-        try:
-            # Force reload to avoid stale cache
-            import llama_cpp.llama_chat_format
 
-            importlib.reload(llama_cpp.llama_chat_format)
+def strip_reasoning(text):
+    return re.sub(
+        r"<think>.*?(?:</think>|$)", "", _normalize_reasoning(text), flags=re.DOTALL
+    ).strip()
 
-            # Auto-detect model type
-            model_name = os.path.basename(model_path).lower()
-            projector_name = os.path.basename(projector_path).lower()
 
-            if "qwen" in model_name or "qwen" in projector_name:
-                chat_handler = Qwen25VLChatHandler(
-                    clip_model_path=projector_path, verbose=False
-                )
-                logger.info("Using Qwen vision chat handler")
-            elif "1.6" in projector_name:
-                chat_handler = Llava16ChatHandler(
-                    clip_model_path=projector_path, verbose=False
-                )
-                logger.info("Using Llava 1.6 chat handler")
-            else:
-                chat_handler = Llava15ChatHandler(
-                    clip_model_path=projector_path, verbose=False
-                )
-                logger.info("Using Llava 1.5 chat handler")
+def resolve_gguf(filename):
+    if not filename.lower().endswith(".gguf"):
+        raise ValueError(f"Select a GGUF file in models/LLM (got {filename!r})")
+    return os.path.abspath(folder_paths.get_full_path_or_raise("LLM", filename))
 
-            kwargs["chat_handler"] = chat_handler
-            kwargs["logits_all"] = True
-        except Exception as e:
-            error_msg = f"Failed to load vision model handler: {e}"
-            logger.error(error_msg)
-            logger.error(f"Traceback: {traceback.format_exc()}")
-            # Projector was explicitly specified - fail instead of silently continuing
-            raise RuntimeError(error_msg)
-    elif has_images:
-        logger.warning("Images provided but no projector specified. Vision disabled.")
 
-    # Load model
-    try:
-        # Suppress llama.cpp stderr output (CUDA init, layer loading, etc.)
-        # But allow errors through for debugging
-        if has_images:
-            # Don't suppress for vision models - need to see mtmd errors
-            model = Llama(**kwargs)
+class _LlamaServer:
+    def __init__(self, settings):
+        executable, model, n_ctx, n_gpu_layers, projector, draft_tokens = settings
+        self.settings = settings
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        command = [
+            executable,
+            "--model",
+            model,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--parallel",
+            "1",
+            "--ctx-size",
+            str(n_ctx),
+            "--gpu-layers",
+            "all" if n_gpu_layers == -1 else str(n_gpu_layers),
+            "--offline",
+            "--no-webui",
+            "--no-context-shift",
+        ]
+        if projector:
+            command.extend(("--mmproj", projector))
         else:
-            old_stderr = sys.stderr
-            sys.stderr = open(os.devnull, "w")
+            command.append("--no-mmproj")
+        if n_gpu_layers == 0:
+            command.extend(("--device", "none", "--no-mmproj-offload"))
+        if draft_tokens:
+            command.extend(
+                ("--spec-type", "draft-mtp", "--spec-draft-n-max", str(draft_tokens))
+            )
+
+        api_key = secrets.token_urlsafe()
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith("LLAMA_ARG_")
+        }
+        env["LLAMA_API_KEY"] = api_key
+        self.log = tempfile.TemporaryFile()  # noqa: SIM115 - closed with the server
+        try:
+            self.process = subprocess.Popen(
+                command,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=self.log,
+                stderr=subprocess.STDOUT,
+            )
+        except OSError as exc:
+            self.log.close()
+            raise RuntimeError(
+                f"Could not start llama-server at {executable}: {exc}"
+            ) from exc
+        self.url = f"http://127.0.0.1:{port}"
+        self.http = requests.Session()
+        self.http.trust_env = False
+        self.http.headers["Authorization"] = f"Bearer {api_key}"
+
+    def wait_until_ready(self):
+        deadline = time.monotonic() + 300
+        while time.monotonic() < deadline:
+            comfy.model_management.throw_exception_if_processing_interrupted()
+            if self.process.poll() is not None:
+                raise RuntimeError("llama-server exited while loading")
             try:
-                model = Llama(**kwargs)
-            finally:
-                sys.stderr.close()
-                sys.stderr = old_stderr
+                with self.http.get(
+                    self.url + "/health", timeout=1, allow_redirects=False
+                ) as response:
+                    if response.status_code == 200:
+                        return
+            except requests.RequestException:
+                pass
+            time.sleep(0.2)
+        raise RuntimeError("llama-server did not become ready within 300 seconds")
 
-        _model_cache[cache_key] = model
+    def _post(self, path, payload, *, stream=False, timeout=300):
+        return self.http.post(
+            self.url + path,
+            json=payload,
+            stream=stream,
+            timeout=(5, timeout),
+            allow_redirects=False,
+        )
 
-        # Log actual GPU usage
-        if n_gpu_layers > 0:
-            logger.info(f"Model loaded with {n_gpu_layers} GPU layers")
-        else:
-            logger.info("Model loaded (CPU only)")
+    @staticmethod
+    def _check_response(response):
+        if response.status_code != 200:
+            response.encoding = "utf-8"
+            raise LlamaRequestError(
+                f"llama-server HTTP {response.status_code}: {response.text[:1000]}"
+            )
 
-        return model
-    except Exception as e:
-        error_msg = f"Failed to load model: {str(e)}"
-        logger.error(error_msg)
-        logger.error(f"Full traceback:\n{traceback.format_exc()}")
-        raise RuntimeError(error_msg)
-
-
-def unload_model_from_cache(cache_key):
-    """Explicitly unload a model from cache and free memory"""
-    if cache_key in _model_cache:
-        logger.info("Unloading model from cache")
-
-        # Suppress llama.cpp cleanup output
-        old_stderr = sys.stderr
-        sys.stderr = open(os.devnull, "w")
-
+    def decision(self, payload, timeout):
+        comfy.model_management.throw_exception_if_processing_interrupted()
         try:
-            del _model_cache[cache_key]
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            with self._post("/v1/systemone", payload, timeout=timeout) as response:
+                self._check_response(response)
+                result = response.json()
+        except (requests.RequestException, ValueError) as exc:
+            raise LlamaRequestError(
+                f"llama-server decision request failed: {exc}"
+            ) from exc
+        comfy.model_management.throw_exception_if_processing_interrupted()
+        return result
+
+    def generate(
+        self,
+        messages,
+        max_tokens,
+        temperature,
+        seed,
+        *,
+        thinking="NONE",
+        keep_reason=False,
+        format="text",
+        top_k=None,
+        top_p=None,
+    ):
+        payload = {
+            "messages": messages,
+            "max_tokens": -1 if max_tokens <= 0 else max_tokens,
+            "temperature": temperature,
+            "seed": seed & 0xFFFFFFFF,
+            "reasoning_format": "deepseek",
+            "stream": True,
+        }
+        if thinking == "OFF":
+            payload["reasoning_effort"] = "none"
+        elif thinking == "ON":
+            payload["chat_template_kwargs"] = {"enable_thinking": True}
+        elif thinking != "NONE":
+            payload["chat_template_kwargs"] = {"enable_thinking": True}
+            payload["reasoning_effort"] = thinking.lower()
+        if format == "json":
+            payload["response_format"] = {"type": "json_object"}
+        if top_k is not None:
+            payload["top_k"] = top_k
+        if top_p is not None:
+            payload["top_p"] = top_p
+
+        parts = []
+        reasoning = []
+        console = _ThinkingConsole(thinking not in ("NONE", "OFF"))
+        comfy.model_management.throw_exception_if_processing_interrupted()
+        try:
+            with self._post("/v1/chat/completions", payload, stream=True) as response:
+                self._check_response(response)
+                for line in response.iter_lines():
+                    comfy.model_management.throw_exception_if_processing_interrupted()
+                    if not line.startswith(b"data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == b"[DONE]":
+                        text = "".join(parts)
+                        if not keep_reason:
+                            return strip_reasoning(text)
+                        text = _normalize_reasoning(text).strip()
+                        if reasoning:
+                            text = (
+                                f"<think>{''.join(reasoning)}</think>\n{text}".strip()
+                            )
+                        return text
+                    chunk = json.loads(data)
+                    if "error" in chunk:
+                        raise LlamaRequestError(f"llama-server: {chunk['error']}")
+                    for choice in chunk.get("choices", ()):
+                        delta = choice.get("delta", {})
+                        if thought := delta.get("reasoning_content"):
+                            reasoning.append(thought)
+                            console.write_reasoning(thought)
+                        if content := delta.get("content"):
+                            parts.append(content)
+                            console.write_response(content)
+                    timings = chunk.get("timings")
+                    if timings and timings.get("predicted_n"):
+                        seconds = (
+                            timings["prompt_ms"] + timings["predicted_ms"]
+                        ) / 1000
+                        logger.info(
+                            "Generated: prompt %s tokens - response %s tokens in %.2fs (%.2f tokens/s)",
+                            timings["prompt_n"],
+                            timings["predicted_n"],
+                            seconds,
+                            timings["predicted_per_second"],
+                        )
+        except (requests.RequestException, ValueError) as exc:
+            raise LlamaRequestError(f"llama-server request failed: {exc}") from exc
         finally:
-            sys.stderr.close()
-            sys.stderr = old_stderr
-            torch.cuda.synchronize()
+            console.finish()
+        raise LlamaRequestError("llama-server stream ended before completion")
+
+    def close(self, read_log=False):
+        self.http.close()
+        exit_code = self.process.poll()
+        if exit_code is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+        with self.log:
+            if read_log:
+                size = self.log.seek(0, os.SEEK_END)
+                self.log.seek(max(0, size - 4096))
+                return exit_code, self.log.read().decode(
+                    "utf-8", errors="replace"
+                ).strip()
+
+
+def _stop_server():
+    global _server
+    if _server is not None:
+        server, _server = _server, None
+        server.close()
+
+
+@atexit.register
+def _shutdown_server():
+    with _server_lock:
+        _stop_server()
+
+
+@contextmanager
+def llamacpp_model(
+    model_path,
+    n_ctx,
+    n_gpu_layers,
+    projector_path,
+    *,
+    unload_model=True,
+    draft_tokens=0,
+):
+    global _server
+    executable = shutil.which(os.environ.get("YALLM_LLAMA_SERVER") or "llama-server")
+    if executable is None:
+        raise RuntimeError(
+            "llama-server not found. Install llama.cpp and put llama-server on PATH "
+            "or set YALLM_LLAMA_SERVER to its full path."
+        )
+    settings = (
+        executable,
+        model_path,
+        n_ctx,
+        n_gpu_layers,
+        projector_path,
+        draft_tokens,
+    )
+    with _server_lock:
+        if _server is not None and (
+            _server.settings != settings or _server.process.poll() is not None
+        ):
+            _stop_server()
+        try:
+            if n_gpu_layers != 0:
+                comfy.model_management.unload_all_models()
+                comfy.model_management.soft_empty_cache()
+            if _server is None:
+                _server = _LlamaServer(settings)
+                _server.wait_until_ready()
+            yield _server
+        except RuntimeError as exc:
+            if _server is None:
+                raise
+            server, _server = _server, None
+            exit_code, tail = server.close(read_log=True)
+            summary = str(exc)
+            if exit_code is not None:
+                summary += f" (exit code {exit_code})"
+            if tail:
+                summary += "\nllama-server log tail:\n" + tail
+            raise RuntimeError(summary) from exc
+        except BaseException:
+            _stop_server()
+            raise
+        else:
+            if unload_model or _server.process.poll() is not None:
+                _stop_server()
 
 
 class LlamacppGenerate:
@@ -261,23 +401,23 @@ class LlamacppGenerate:
                 "seed": ("INT", {"default": 0, "min": 0, "max": 0xFFFFFFFFFFFFFFFF}),
                 "temperature": (
                     "FLOAT",
-                    {"default": 1.0, "min": 0, "max": 2, "step": 0.05},
+                    {"default": 0.8, "min": 0, "max": 2, "step": 0.05},
                 ),
                 "max_tokens": (
                     "INT",
                     {
-                        "default": 1000,
-                        "min": -1,
+                        "default": -1,
+                        "min": -2,
                         "max": 8192,
-                        "tooltip": "-1 for unlimited",
+                        "tooltip": "-1 or -2 allows generation up to the context limit.",
                     },
                 ),
                 "n_ctx": (
                     "INT",
                     {
-                        "default": 8192,
-                        "min": 128,
-                        "max": 32768,
+                        "default": 2048,
+                        "min": 1,
+                        "max": 262144,
                         "tooltip": "Context window size",
                     },
                 ),
@@ -287,14 +427,7 @@ class LlamacppGenerate:
                         "default": -1,
                         "min": -1,
                         "max": 256,
-                        "tooltip": "-1 for all layers on GPU, 0 for CPU only. Requires llama-cpp-python with CUDA support.",
-                    },
-                ),
-                "unload_model": (
-                    "BOOLEAN",
-                    {
-                        "default": True,
-                        "tooltip": "Unload model after generation to free memory",
+                        "tooltip": "-1 for all layers on GPU, 0 for CPU only. Requires a GPU-enabled llama-server.",
                     },
                 ),
             },
@@ -302,15 +435,23 @@ class LlamacppGenerate:
                 "images": (
                     "IMAGE",
                     {
-                        "forceInput": True,
+                        "forceInput": False,
                         "tooltip": "Images for vision models (requires projector)",
                     },
                 ),
                 "projector": (
                     get_mmproj_models(),
-                    {"tooltip": "Vision projection model for multimodal models (mmproj*.gguf)"},
+                    {
+                        "tooltip": "Vision projection model for multimodal models (mmproj*.gguf)"
+                    },
                 ),
+                "thinking": (THINKING_OPTIONS, {"default": "NONE"}),
+                "keep_reason": ("BOOLEAN", {"default": False}),
+                "format": (["text", "json", ""], {"default": "text"}),
+                "unload_model": ("BOOLEAN", UNLOAD_MODEL_OPTIONS),
+                "draft_tokens": ("INT", DRAFT_TOKENS_OPTIONS),
             },
+            "hidden": {"keep_alive": ("INT",)},
         }
 
     RETURN_TYPES = ("STRING",)
@@ -327,124 +468,60 @@ class LlamacppGenerate:
         max_tokens,
         n_ctx,
         n_gpu_layers,
-        unload_model,
+        unload_model=True,
         images=None,
         projector="(none)",
+        thinking="NONE",
+        keep_reason=False,
+        format="text",
+        keep_alive=None,
+        draft_tokens=0,
     ):
-        # 1. Validate model
-        if model == "(no models found)":
-            return (
-                "Error: No GGUF models found in models/LLM directory. Please add models.",
+        model_path = resolve_gguf(model)
+        projector_path = (
+            resolve_gguf(projector) if projector and projector != "(none)" else None
+        )
+
+        content = [{"type": "text", "text": prompt}]
+        if images is not None:
+            for image in images:
+                if image.shape[0] and image.shape[1]:
+                    if projector_path is None:
+                        raise ValueError("Select a matching mmproj GGUF to use images")
+                    content.append(
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": convert_image_to_data_url(image)},
+                        }
+                    )
+        messages = [
+            {
+                "role": "system",
+                "content": "You are a willing AI assistant. You will follow user's instructions exactly.",
+            },
+            {"role": "user", "content": content if len(content) > 1 else prompt},
+        ]
+        print(f"Llamacpp generation ({os.path.basename(model)}):", flush=True)
+        with llamacpp_model(
+            model_path,
+            n_ctx,
+            n_gpu_layers,
+            projector_path,
+            unload_model=resolve_saved_unload_model(unload_model, keep_alive),
+            draft_tokens=draft_tokens,
+        ) as server:
+            response = server.generate(
+                messages,
+                max_tokens,
+                temperature,
+                seed,
+                thinking=thinking,
+                keep_reason=keep_reason,
+                format=format,
             )
-
-        model_path = folder_paths.get_full_path("LLM", model)
-        if not model_path or not os.path.exists(model_path):
-            return (f"Error: Model file not found: {model}",)
-
-        # 2. Resolve projector path (if provided)
-        projector_path = ""
-        if projector and projector != "(none)":
-            logger.info(f"Looking for projector: {projector}")
-            projector_path = folder_paths.get_full_path("LLM", projector)
-            logger.info(f"Resolved projector path: {projector_path}")
-            if not projector_path or not os.path.exists(projector_path):
-                error_msg = f"Projector model not found: {projector} (resolved to: {projector_path})"
-                logger.error(error_msg)
-                return (f"Error: {error_msg}",)
-            logger.info(f"Found projector: {projector_path}")
-
-        # 3. Clear ComfyUI memory
-        clear_memory_for_llamacpp()
-
-        # 4. Get or load model from cache
-        cache_key = f"{model_path}_{n_ctx}_{n_gpu_layers}_{projector_path}"
-        try:
-            llm_model = get_or_load_model(
-                model_path, n_ctx, n_gpu_layers, projector_path, images is not None
-            )
-        except Exception as e:
-            return (f"Error loading model: {str(e)}",)
-
-        # 5. Build messages
-        if images is not None and len(images) > 0:
-            content = [{"type": "text", "text": prompt}]
-            valid_images = 0
-            # Process all images in batch
-            for img in images:
-                # Skip images with zero dimensions
-                if img.shape[0] == 0 or img.shape[1] == 0:
-                    continue
-                img_data_url = convert_image_to_data_url(img)
-                content.append(
-                    {"type": "image_url", "image_url": {"url": img_data_url}}
-                )
-                valid_images += 1
-
-            if valid_images > 0:
-                messages = [{"role": "user", "content": content}]
-                logger.info(f"Processing {valid_images} image(s) with prompt")
-            else:
-                # All images were invalid, fall back to text-only
-                messages = [{"role": "user", "content": prompt}]
-        else:
-            messages = [{"role": "user", "content": prompt}]
-
-        # 6. Generate with streaming output
-        full_response = ""
-        print(f"Llamacpp generation ({os.path.basename(model)}):")
-        # print(f"\033[33mPrompt: {prompt}\033[0m")
-        # print()  # Newline between prompt and response
-
-        try:
-            stream = llm_model.create_chat_completion(
-                messages=messages,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                seed=seed if seed > 0 else None,
-                stream=True,
-            )
-
-            for chunk in stream:
-                delta = chunk["choices"][0]["delta"].get("content", "")
-                if delta:
-                    full_response += delta
-                    print(f"\033[32m{delta}\033[0m", end="", flush=True)
-
-            print()  # Newline after generation
-
-            # Get timing statistics from llama.cpp
-            timings = llama_cpp.llama_perf_context(llm_model._ctx.ctx)
-            prompt_tokens = timings.n_p_eval
-            completion_tokens = timings.n_eval
-            total_time_s = (timings.t_p_eval_ms + timings.t_eval_ms) / 1000.0
-
-            # Display statistics similar to Ollama format
-            if completion_tokens > 0 and timings.t_eval_ms > 0:
-                tokens_per_sec = completion_tokens / (timings.t_eval_ms / 1000.0)
-                logger.info(
-                    f"Generated: prompt {prompt_tokens} tokens - response {completion_tokens} tokens in {total_time_s:.2f}s ({tokens_per_sec:.2f} tokens/s)"
-                )
-
-        except torch.cuda.OutOfMemoryError:
-            error = "CUDA OOM. Try reducing n_gpu_layers or use smaller model."
-            logger.error(error)
-            if unload_model:
-                unload_model_from_cache(cache_key)
-            return (error,)
-        except Exception as e:
-            error = f"Llamacpp Error: {type(e).__name__}: {str(e)}"
-            logger.error(error)
-            if unload_model:
-                unload_model_from_cache(cache_key)
-            return (error,)
-
-        # 7. Handle unload
-        if unload_model:
-            unload_model_from_cache(cache_key)
-        else:
-            logger.info("Model kept in cache for future use")
-
-        return (full_response.strip(),)
+            if not response:
+                raise ValueError("Response is empty")
+            return (response,)
 
 
 NODE_CLASS_MAPPINGS = {

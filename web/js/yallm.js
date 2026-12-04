@@ -1,30 +1,102 @@
 import { app } from "/scripts/app.js";
+import { api } from "/scripts/api.js";
 
-const fetchModels = async (url) => {
-  try {
-    const response = await fetch("/yallm/get_ollama_models", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        url,
-      }),
-    });
+const ollamaNodes = new Set([
+  "yaOllamaChat", "yaOllamaChatDual", "yaOllamaGenerate", "yaOllamaDecision", "yaSEGSCaptioner", "yaSEGSCaptionerV2",
+]);
+const llamaCppNodes = new Set([
+  "yaLlamacppGenerate", "yaLlamacppDecision", "yaLlamacppChatDual", "yaLlamacppSEGSCaptioner", "yaLlamacppSEGSCaptionerV2",
+]);
+const modelWidgetNames = new Set(["model", "model1", "model2"]);
+const legacyLlamaGenerateWidgets = [
+  "prompt", "model", "seed", "control_after_generate", "temperature", "max_tokens",
+  "n_ctx", "n_gpu_layers", "unload_model", "projector", "thinking", "keep_reason",
+  "format", "keep_alive", "draft_tokens",
+];
+const groupedLegacyLlamaGenerateWidgets = [
+  "prompt", "model", "projector",
+  "seed", "control_after_generate", "temperature", "max_tokens",
+  "thinking", "keep_reason", "format",
+  "n_ctx", "n_gpu_layers", "draft_tokens", "unload_model", "keep_alive",
+];
+const legacyLlamaCaptionWidgets = [
+  "prompt_template", "model", "projector", "seed", "control_after_generate",
+  "temperature", "max_tokens", "n_ctx", "n_gpu_layers", "unload_model",
+  "thinking", "keep_reason", "keep_alive", "draft_tokens",
+];
+const llamaGenerateWidgets = groupedLegacyLlamaGenerateWidgets.filter((name) => name !== "keep_alive");
+const llamaCaptionWidgets = legacyLlamaCaptionWidgets
+  .filter((name) => name !== "unload_model")
+  .map((name) => name === "keep_alive" ? "unload_model" : name);
+const llamaDecisionWidgets = [
+  "state", "prompt", "mode", "criteria", "model", "cutoff", "unload_model", "timeout",
+  "n_ctx", "n_gpu_layers", "projector",
+];
+const llamaDualWidgets = [
+  "system", "prompt1", "prompt2", "model1", "model2", "seed", "control_after_generate",
+  "top_k", "top_p", "temperature", "num_ctx", "num_predict", "n_gpu_layers",
+  "unload_model", "keep_thinking", "format",
+];
+const llamaWidgetOrders = new Map([
+  ["yaLlamacppGenerate", llamaGenerateWidgets],
+  ["yaLlamacppSEGSCaptioner", llamaCaptionWidgets],
+  ["yaLlamacppSEGSCaptionerV2", llamaCaptionWidgets],
+  ["yaLlamacppDecision", llamaDecisionWidgets],
+  ["yaLlamacppChatDual", llamaDualWidgets],
+]);
+const llamaGenerateWidgetOrder = new Map(llamaGenerateWidgets.map((name, index) => [name, index]));
 
-    if (response.ok) {
-      const models = await response.json();
-      console.debug("yallmNodes: Fetched models:", models);
-      if (!Array.isArray(models) || !models.every((model) => typeof model === "string")) {
-        throw new Error("Invalid model list");
+const migrateLlamaRetention = (info, currentOrder) => {
+  let named = info.widgets_values_named;
+  if (!named && Array.isArray(info.widgets_values)) {
+    const values = info.widgets_values;
+    let order = currentOrder;
+    if (order === llamaGenerateWidgets) {
+      if (typeof values[2] === "number") {
+        order = legacyLlamaGenerateWidgets;
+      } else if (typeof values[order.indexOf("unload_model") + 1] === "number") {
+        order = groupedLegacyLlamaGenerateWidgets;
       }
-      return models;
-    } else {
-      console.error(`yallmNodes: Failed to fetch models: ${response.status}`);
-      return null;
+    } else if (order === llamaCaptionWidgets && typeof values[legacyLlamaCaptionWidgets.indexOf("unload_model")] === "boolean") {
+      order = legacyLlamaCaptionWidgets;
     }
+    named = Object.fromEntries(order.slice(0, values.length).map((name, index) => [name, values[index]]));
+  }
+  if (!named) return info;
+  const { unload_model: oldUnload, keep_alive: keepAlive, keep, ...widgets } = named;
+  // New positional layouts place the checkbox where the old integer was saved.
+  const oldKeep = keepAlive ?? keep ?? (typeof oldUnload === "number" ? oldUnload : undefined);
+  const unloadModel = oldKeep == null || oldKeep === -2 ? oldUnload !== false : oldKeep !== -1;
+  return { ...info, widgets_values_named: { ...widgets, unload_model: unloadModel } };
+};
+
+const postJSON = async (path, body) => {
+  const options = { method: "POST" };
+  if (body !== undefined) {
+    options.headers = { "Content-Type": "application/json" };
+    options.body = JSON.stringify(body);
+  }
+  const response = await api.fetchApi(path, options);
+  const result = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new Error(typeof result?.error === "string" ? result.error : `HTTP ${response.status}`);
+  }
+  return result;
+};
+
+const isStringList = (list) => Array.isArray(list) && list.every((item) => typeof item === "string");
+
+const fetchModelChoices = async (url, isLlamaCpp) => {
+  try {
+    const choices = isLlamaCpp
+      ? await postJSON("/yallm/get_llamacpp_models")
+      : { models: await postJSON("/yallm/get_ollama_models", { url }), projectors: [] };
+    if (!isStringList(choices?.models) || !isStringList(choices?.projectors)) {
+      throw new Error("Invalid model list");
+    }
+    return choices;
   } catch (error) {
-    console.error(`yallmNodes: Error fetching models`, error);
+    console.error("Ya LLM: Could not refresh models", error);
     return null;
   }
 };
@@ -41,39 +113,65 @@ app.registerExtension({
   },
   
   async beforeRegisterNodeDef(nodeType, nodeData, app) {
-    // Populate model dropdowns for Ollama nodes.
-    if (["yaOllamaChat", "yaOllamaGenerate", "yaOllamaDecision", "yaSEGSCaptioner", "yaSEGSCaptionerV2"].includes(nodeType?.prototype.comfyClass)) {
+    const comfyClass = nodeType?.prototype.comfyClass;
+    const isLlamaCpp = llamaCppNodes.has(comfyClass);
+    const isLlamaGenerate = comfyClass === "yaLlamacppGenerate";
+    const widgetOrder = llamaWidgetOrders.get(comfyClass);
+    if (widgetOrder) {
+      nodeData.fallbackWidgetsValuesNames = widgetOrder;
+      const configure = nodeType.prototype.configure;
+      nodeType.prototype.configure = function (info, ...args) {
+        return configure.call(this, migrateLlamaRetention(info, widgetOrder), ...args);
+      };
+    }
+    if (isLlamaCpp || ollamaNodes.has(comfyClass)) {
       const originalNodeCreated = nodeType.prototype.onNodeCreated;
       nodeType.prototype.onNodeCreated = function () {
         const result = originalNodeCreated?.apply(this, arguments);
+        if (isLlamaGenerate) {
+          const order = (widget) => llamaGenerateWidgetOrder.get(widget.name) ?? llamaGenerateWidgetOrder.size;
+          this.widgets = [...this.widgets].sort((a, b) => order(a) - order(b));
+        }
         const urlWidget = this.widgets.find((w) => w.name === "url");
-        const modelWidget = this.widgets.find((w) => w.name === "model");
-        if (!urlWidget || !modelWidget) return result;
+        const dropdowns = this.widgets.filter((w) => modelWidgetNames.has(w.name) || (isLlamaCpp && w.name === "projector"));
+        if (!isLlamaCpp && (!urlWidget || !dropdowns.length)) return result;
 
         let revision = 0;
         let removed = false;
-        let lastModels = [...modelWidget.options.values];
+        const lastChoices = new Map(dropdowns.map((widget) => [widget, [...widget.options.values]]));
         const updateModels = async () => {
           const request = ++revision;
-          const url = urlWidget.value;
-          const models = await fetchModels(url);
-          if (removed || request !== revision || url !== urlWidget.value) return;
+          const url = urlWidget?.value;
+          const choices = await fetchModelChoices(url, isLlamaCpp);
+          if (removed || request !== revision || url !== urlWidget?.value) return;
 
           // A failed refresh must not discard the last usable list or selection.
-          if (models !== null) lastModels = models;
-          modelWidget.options.values = [...lastModels];
-          if (models !== null && !models.includes(modelWidget.value)) {
-            modelWidget.value = models[0] ?? "";
+          for (const widget of dropdowns) {
+            if (choices !== null) {
+              let values = choices.models;
+              if (widget.name === "projector") {
+                values = Object.hasOwn(nodeData.input?.required ?? {}, widget.name)
+                  ? choices.projectors.filter((projector) => projector !== "(none)")
+                  : choices.projectors;
+              } else if (isLlamaCpp && widget.name === "model2") {
+                values = ["(same as model1)", ...values];
+              }
+              lastChoices.set(widget, values);
+              if (!values.includes(widget.value)) widget.value = values[0] ?? "";
+            }
+            widget.options.values = [...lastChoices.get(widget)];
           }
           this.graph?.setDirtyCanvas(true);
         };
         registeredNodes.set(this, updateModels);
 
-        const callback = urlWidget.callback;
-        urlWidget.callback = function () {
-          callback?.apply(this, arguments);
-          return updateModels();
-        };
+        if (urlWidget) {
+          const callback = urlWidget.callback;
+          urlWidget.callback = function () {
+            callback?.apply(this, arguments);
+            return updateModels();
+          };
+        }
         this.addWidget("button", "Refresh models", null, updateModels, { serialize: false });
 
         // Configuration restores saved widget values after node creation.

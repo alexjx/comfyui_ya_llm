@@ -4,7 +4,7 @@ A comprehensive collection of LLM integration nodes for ComfyUI, providing simpl
 
 ## Overview
 
-This custom node pack provides seamless integration with both OpenAI-compatible APIs and Ollama for local LLM inference. It's designed to be simple yet tunable, filling the gap between overly complex and overly simple LLM nodes.
+This custom node pack provides seamless integration with OpenAI-compatible APIs, Ollama, and llama.cpp for LLM inference. It's designed to be simple yet tunable, filling the gap between overly complex and overly simple LLM nodes.
 
 ## Features
 
@@ -97,6 +97,10 @@ Generate images using GPT vision models with prompt and reference image support.
 - Batch output support
 
 ---
+
+### llama.cpp Nodes
+
+Use **Llamacpp Generate**, **Llamacpp Decision**, **Llamacpp Chat Dual Round**, and both **Llamacpp SEGS Captioners** for offline GGUF inference. See the [node controls and VRAM settings](docs/LLAMACPP_QUICKSTART.md) and the [runtime upgrade procedure](docs/LLAMACPP_INSTALL.md).
 
 ### Ollama Nodes
 
@@ -251,7 +255,7 @@ Multi-turn conversation with two different models (useful for refinement workflo
 - `temperature` (FLOAT, required): Sampling temperature (default: 0.8)
 - `num_ctx` (INT, required): Context window size (default: 2048)
 - `num_predict` (INT, required): Max tokens to predict (default: -1)
-- `tfs_z` (FLOAT, required): Tail free sampling (1-1000, default: 1)
+- `tfs_z`: Legacy widget for saved workflows. Current Ollama servers ignore this parameter. [Ollama server options](https://github.com/ollama/ollama/blob/v0.40.18/api/types.go#L645-L661)
 - `keep_alive` (INT, required): Keep models in memory (seconds, default: 1)
 - `keep_thinking` (BOOLEAN, required): Keep thinking tags in output
 - `format` (STRING, required): Output format

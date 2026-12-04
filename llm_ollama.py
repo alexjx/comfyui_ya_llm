@@ -1,24 +1,22 @@
 import base64
 import gc
 import inspect
-import json
 import logging
-import math
 import re
 import time
 from io import BytesIO
 from types import MethodType
 
+import comfy.model_management
 import numpy as np
 import ollama
 import torch
 from aiohttp import web
 from ollama import Client
 from PIL import Image
-
-import comfy.model_management
 from server import PromptServer
 
+from .decision import decision_question, decision_values
 
 # Set the logging level for httpx and httpcore to WARNING or ERROR
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -790,19 +788,6 @@ Identical inputs can be cached by ComfyUI.
     FUNCTION = "ollama_decision"
     CATEGORY = "Yet Another LLM"
 
-    @staticmethod
-    def _number(value, maximum, label):
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, (int, float))
-            or not math.isfinite(value)
-            or not 0 <= value <= maximum
-        ):
-            raise ValueError(
-                f"{label} must be a finite number between 0 and {maximum}."
-            )
-        return float(value)
-
     def ollama_decision(
         self,
         state,
@@ -816,56 +801,9 @@ Identical inputs can be cached by ComfyUI.
         timeout,
         images=None,
     ):
-        if not state.strip() or not prompt.strip():
-            raise ValueError("State and prompt must not be empty.")
         if not model.strip() or not url.strip():
             raise ValueError("Model and URL must not be empty.")
-        if mode not in ("choice", "noul", "score"):
-            raise ValueError("Decision type must be choice, noul, or score.")
-
-        question = {"type": mode, "instructions": prompt}
-        maximum = 1
-        if mode != "noul":
-            # Duplicate labels would silently change the branch index.
-            def unique_object(pairs):
-                result = {}
-                for key, value in pairs:
-                    if key in result:
-                        raise ValueError(f"Duplicate criterion label: {key}")
-                    result[key] = value
-                return result
-
-            try:
-                parsed = json.loads(criteria, object_pairs_hook=unique_object)
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"Criteria must be valid JSON: {exc.msg}") from exc
-            if mode == "choice":
-                if (
-                    not isinstance(parsed, dict)
-                    or not 2 <= len(parsed) <= 26
-                    or any(
-                        not key.strip()
-                        or (value is not None and not isinstance(value, str))
-                        for key, value in parsed.items()
-                    )
-                ):
-                    raise ValueError(
-                        "Choice criteria must be a JSON object with 2–26 nonempty "
-                        "labels and string or null descriptions."
-                    )
-            else:
-                if (
-                    not isinstance(parsed, list)
-                    or not 2 <= len(parsed) <= 10
-                    or any(not isinstance(v, str) or not v.strip() for v in parsed)
-                ):
-                    raise ValueError(
-                        "Score criteria must be a JSON array of 2–10 nonempty strings."
-                    )
-                maximum = len(parsed) - 1
-            question["criteria"] = parsed
-
-        cutoff = self._number(cutoff, maximum, "Cutoff")
+        question, cutoff = decision_question(state, prompt, mode, criteria, cutoff)
         if not 1 <= timeout <= 3600 or not -1 <= keep <= 3600:
             raise ValueError("Timeout or keep is outside its supported range.")
         if not hasattr(ollama.Client, "systemone"):
@@ -918,36 +856,9 @@ Identical inputs can be cached by ComfyUI.
                     wait_for_model_unload(client, model.strip())
 
         answer = response.answers.get("decision")
-        if answer is None or answer.type != mode:
-            raise ValueError("Ollama returned a missing or mismatched decision answer.")
-        choice, index = "", -1
-        if mode in ("choice", "score"):
-            expected_keys = (
-                set(parsed)
-                if mode == "choice"
-                else {str(i) for i in range(len(parsed))}
-            )
-            if set(answer.probabilities) != expected_keys:
-                raise ValueError(
-                    "Ollama returned probabilities for unexpected criteria."
-                )
-            for probability in answer.probabilities.values():
-                self._number(probability, 1, "Probability")
-            self._number(answer.confidence, 1, "Confidence")
-        if mode == "choice":
-            choice = answer.choice
-            if choice not in parsed:
-                raise ValueError(
-                    "Ollama returned a choice outside the supplied criteria."
-                )
-            index = list(parsed).index(choice)
-            value = answer.probabilities[choice]
-        elif mode == "noul":
-            value = answer.noul
-        else:
-            value = answer.score
-        value = self._number(value, maximum, "Decision value")
-        passed = value >= cutoff
+        choice, index, value, passed = decision_values(
+            answer.model_dump() if answer is not None else None, question, cutoff
+        )
         print(
             f"\033[32mOllama Decision ({mode}): model={model!r}, choice={choice!r}, "
             f"index={index}, value={value:.4f}, passed={passed}\033[0m",
