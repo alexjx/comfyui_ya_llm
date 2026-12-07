@@ -250,6 +250,7 @@ class _LlamaServer:
 
         parts = []
         reasoning = []
+        timings = None
         console = _ThinkingConsole(thinking not in ("NONE", "OFF"))
         comfy.model_management.throw_exception_if_processing_interrupted()
         try:
@@ -261,15 +262,7 @@ class _LlamaServer:
                         continue
                     data = line[5:].strip()
                     if data == b"[DONE]":
-                        text = "".join(parts)
-                        if not keep_reason:
-                            return strip_reasoning(text)
-                        text = _normalize_reasoning(text).strip()
-                        if reasoning:
-                            text = (
-                                f"<think>{''.join(reasoning)}</think>\n{text}".strip()
-                            )
-                        return text
+                        break
                     chunk = json.loads(data)
                     if "error" in chunk:
                         raise LlamaRequestError(f"llama-server: {chunk['error']}")
@@ -281,23 +274,33 @@ class _LlamaServer:
                         if content := delta.get("content"):
                             parts.append(content)
                             console.write_response(content)
-                    timings = chunk.get("timings")
-                    if timings and timings.get("predicted_n"):
-                        seconds = (
-                            timings["prompt_ms"] + timings["predicted_ms"]
-                        ) / 1000
-                        logger.info(
-                            "Generated: prompt %s tokens - response %s tokens in %.2fs (%.2f tokens/s)",
-                            timings["prompt_n"],
-                            timings["predicted_n"],
-                            seconds,
-                            timings["predicted_per_second"],
-                        )
+                    if (chunk_timings := chunk.get("timings")) and chunk_timings.get("predicted_n"):
+                        timings = chunk_timings
+                else:
+                    raise LlamaRequestError("llama-server stream ended before completion")
         except (requests.RequestException, ValueError) as exc:
             raise LlamaRequestError(f"llama-server request failed: {exc}") from exc
         finally:
             console.finish()
-        raise LlamaRequestError("llama-server stream ended before completion")
+
+        if timings:
+            seconds = (
+                timings["prompt_ms"] + timings["predicted_ms"]
+            ) / 1000
+            logger.info(
+                "Generated: prompt %s tokens - response %s tokens in %.2fs (%.2f tokens/s)",
+                timings["prompt_n"],
+                timings["predicted_n"],
+                seconds,
+                timings["predicted_per_second"],
+            )
+        text = "".join(parts)
+        if not keep_reason:
+            return strip_reasoning(text)
+        text = _normalize_reasoning(text).strip()
+        if reasoning:
+            text = f"<think>{''.join(reasoning)}</think>\n{text}".strip()
+        return text
 
     def close(self, read_log=False):
         self.http.close()

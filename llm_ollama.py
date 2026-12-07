@@ -143,7 +143,7 @@ class _ThinkingConsole:
     def finish(self):
         self._write(self.pending, self.reasoning)
         self.pending = ""
-        print()
+        print(flush=True)
 
 
 class OllamaGenerate:

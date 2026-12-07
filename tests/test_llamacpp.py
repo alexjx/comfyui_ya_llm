@@ -101,6 +101,29 @@ class LlamacppTests(unittest.TestCase):
         self.process.terminate.assert_called_once()
         self.module.comfy.model_management.unload_all_models.assert_not_called()
 
+    def test_console_finishes_before_logging_generation_timings(self):
+        self.response.iter_lines.return_value.insert(
+            1,
+            b'data: {"timings":{"prompt_n":2,"prompt_ms":100,"predicted_n":1,'
+            b'"predicted_ms":50,"predicted_per_second":20}}',
+        )
+        output = Mock()
+        console = self.module._ThinkingConsole.return_value
+        output.attach_mock(console, "console")
+        with patch.object(self.module.logger, "info", output.info):
+            self.assertEqual(self.generate(), ("Hello",))
+
+        console.finish.assert_called_once_with()
+        timing_log = output.info.call_args
+        self.assertTrue(timing_log.args[0].startswith("Generated:"))
+        output.assert_has_calls(
+            [
+                call.console.write_response("Hello"),
+                call.console.finish(),
+                call.info(*timing_log.args),
+            ]
+        )
+
     def test_unload_waits_for_server_exit_after_kill(self):
         self.process.wait.side_effect = [
             self.module.subprocess.TimeoutExpired("llama-server", 5),
