@@ -39,6 +39,7 @@ async def get_llamacpp_models(_request):
         {
             "models": llm_llamacpp.get_gguf_models(),
             "projectors": llm_llamacpp.get_mmproj_models(),
+            "loras": llm_llamacpp.get_lora_models(),
         }
     )
 

@@ -21,9 +21,8 @@ def load_node():
     paths.models_dir = "/models"
     paths.add_model_folder_path = Mock()
     paths.get_filename_list = Mock(return_value=["model.gguf"])
-    paths.get_full_path_or_raise = Mock(
-        side_effect=lambda _folder, name: f"/models/LLM/{name}"
-    )
+    model_dirs = {"LLM": "/models/LLM", "LLM_loras": "/models/LLM/loras"}
+    paths.get_full_path_or_raise = Mock(side_effect=lambda folder, name: f"{model_dirs[folder]}/{name}")
     ollama = ModuleType("yallm_test.llm_ollama")
     ollama._ThinkingConsole = Mock()
     spec = importlib.util.spec_from_file_location(
@@ -95,6 +94,7 @@ class LlamacppTests(unittest.TestCase):
         command = self.popen.call_args.args[0]
         self.assertIn("--offline", command)
         self.assertNotIn("--spec-type", command)
+        self.assertNotIn("--lora-scaled", command)
         self.assertEqual(command[command.index("--host") + 1], "127.0.0.1")
         self.assertEqual(command[command.index("--device") + 1], "none")
         self.assertEqual(self.http.post.call_args.kwargs["json"]["seed"], 123)
@@ -190,6 +190,43 @@ class LlamacppTests(unittest.TestCase):
         self.popen.side_effect = start_replacement
         self.assertEqual(self.generate(n_gpu_layers=-1, draft_tokens=4), ("Hello",))
         replacement.wait.assert_called_once_with(timeout=5)
+
+    def test_generate_discovers_adapters_and_the_first_model_shard(self):
+        self.module.folder_paths.get_filename_list.side_effect = {
+            "LLM": [
+                "model-00001-of-00002.gguf",
+                "model-00002-of-00002.gguf",
+                "mmproj-model.gguf",
+                "loras/adapter.gguf",
+            ],
+            "LLM_loras": ["adapter.gguf", "notes.txt"],
+        }.__getitem__
+        schema = self.node.INPUT_TYPES()
+        self.assertEqual(schema["required"]["model"][0], ["model-00001-of-00002.gguf"])
+        self.assertEqual(schema["optional"]["projector"][0], ["(none)", "mmproj-model.gguf"])
+        self.assertEqual(schema["optional"]["lora"][0], ["(none)", "adapter.gguf"])
+
+    def test_adapter_settings_control_worker_reuse(self):
+        name = "adapter, v1.gguf"
+        self.assertEqual(self.generate(unload=False, lora=name, lora_strength=1.8), ("Hello",))
+        self.module.folder_paths.get_full_path_or_raise.assert_called_with("LLM_loras", name)
+        command = self.popen.call_args.args[0]
+        self.assertEqual(command[command.index("--lora-scaled") + 1], '"adapter, v1.gguf:1.8"')
+        self.assertEqual(self.popen.call_args.kwargs["cwd"], "/models/LLM/loras")
+
+        self.generate(unload=False, lora=name, lora_strength=1.8)
+        self.popen.assert_called_once()
+        self.generate(unload=False, lora=name, lora_strength=0.5)
+        self.assertEqual(self.popen.call_count, 2)
+        self.process.wait.assert_called_once_with(timeout=5)
+        self.generate(unload=False)
+        self.assertEqual(self.popen.call_count, 3)
+        self.assertNotIn("--lora-scaled", self.popen.call_args.args[0])
+
+    def test_adapter_requires_gguf_at_load_boundary(self):
+        with self.assertRaisesRegex(ValueError, "GGUF"):
+            self.generate(lora="adapter.safetensors")
+        self.popen.assert_not_called()
 
     def test_recover_from_incomplete_stream(self):
         self.response.iter_lines.return_value = [

@@ -27,6 +27,8 @@ logger = logging.getLogger(__name__)
 llm_dir = os.path.join(folder_paths.models_dir, "LLM")
 os.makedirs(llm_dir, exist_ok=True)
 folder_paths.add_model_folder_path("LLM", llm_dir)
+llm_lora_dir = os.path.join(llm_dir, "loras")
+folder_paths.add_model_folder_path("LLM_loras", llm_lora_dir)
 
 _server = None
 _server_lock = threading.Lock()
@@ -58,7 +60,10 @@ def get_gguf_models():
     return [
         f
         for f in files
-        if f.lower().endswith(".gguf") and "mmproj" not in os.path.basename(f).lower()
+        if f.lower().endswith(".gguf")
+        and not f.startswith("loras" + os.sep)
+        and "mmproj" not in os.path.basename(f).lower()
+        and not re.search(r"-(?!00001)\d{5}-of-\d{5}\.gguf$", f.lower())
     ] or ["(no models found)"]
 
 
@@ -67,7 +72,15 @@ def get_mmproj_models():
     return ["(none)"] + [
         f
         for f in files
-        if f.lower().endswith(".gguf") and "mmproj" in os.path.basename(f).lower()
+        if f.lower().endswith(".gguf")
+        and not f.startswith("loras" + os.sep)
+        and "mmproj" in os.path.basename(f).lower()
+    ]
+
+
+def get_lora_models():
+    return ["(none)"] + [
+        f for f in folder_paths.get_filename_list("LLM_loras") if f.lower().endswith(".gguf")
     ]
 
 
@@ -98,15 +111,15 @@ def strip_reasoning(text):
     ).strip()
 
 
-def resolve_gguf(filename):
+def resolve_gguf(filename, folder="LLM"):
     if not filename.lower().endswith(".gguf"):
-        raise ValueError(f"Select a GGUF file in models/LLM (got {filename!r})")
-    return os.path.abspath(folder_paths.get_full_path_or_raise("LLM", filename))
+        raise ValueError(f"Select a GGUF file (got {filename!r})")
+    return os.path.abspath(folder_paths.get_full_path_or_raise(folder, filename))
 
 
 class _LlamaServer:
     def __init__(self, settings):
-        executable, model, n_ctx, n_gpu_layers, projector, draft_tokens = settings
+        executable, model, n_ctx, n_gpu_layers, projector, draft_tokens, lora = settings
         self.settings = settings
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
@@ -139,6 +152,17 @@ class _LlamaServer:
             command.extend(
                 ("--spec-type", "draft-mtp", "--spec-draft-n-max", str(draft_tokens))
             )
+        cwd = None
+        if lora is not None:
+            lora_path, strength = lora
+            # llama.cpp uses a colon between the path and scale, including on Windows.
+            cwd, filename = os.path.split(lora_path)
+            if ":" in filename:
+                raise ValueError("A llama.cpp LoRA filename cannot contain a colon")
+            argument = f"{filename}:{strength}"
+            if "," in argument or '"' in argument:
+                argument = '"' + argument.replace('"', '""') + '"'
+            command.extend(("--lora-scaled", argument))
 
         api_key = secrets.token_urlsafe()
         env = {
@@ -151,6 +175,7 @@ class _LlamaServer:
         try:
             self.process = subprocess.Popen(
                 command,
+                cwd=cwd,
                 env=env,
                 stdin=subprocess.DEVNULL,
                 stdout=self.log,
@@ -343,6 +368,8 @@ def llamacpp_model(
     *,
     unload_model=True,
     draft_tokens=0,
+    lora_path=None,
+    lora_strength=1.0,
 ):
     global _server
     executable = shutil.which(os.environ.get("YALLM_LLAMA_SERVER") or "llama-server")
@@ -352,12 +379,13 @@ def llamacpp_model(
             "or set YALLM_LLAMA_SERVER to its full path."
         )
     settings = (
-        executable,
+        os.path.abspath(executable),
         model_path,
         n_ctx,
         n_gpu_layers,
         projector_path,
         draft_tokens,
+        (lora_path, lora_strength) if lora_path is not None else None,
     )
     with _server_lock:
         if _server is not None and (
@@ -453,6 +481,14 @@ class LlamacppGenerate:
                 "format": (["text", "json", ""], {"default": "text"}),
                 "unload_model": ("BOOLEAN", UNLOAD_MODEL_OPTIONS),
                 "draft_tokens": ("INT", DRAFT_TOKENS_OPTIONS),
+                "lora": (
+                    get_lora_models(),
+                    {"tooltip": "GGUF adapter from models/LLM/loras"},
+                ),
+                "lora_strength": (
+                    "FLOAT",
+                    {"default": 1.0, "min": -100.0, "max": 100.0, "step": 0.01},
+                ),
             },
             "hidden": {"keep_alive": ("INT",)},
         }
@@ -479,11 +515,14 @@ class LlamacppGenerate:
         format="text",
         keep_alive=None,
         draft_tokens=0,
+        lora="(none)",
+        lora_strength=1.0,
     ):
         model_path = resolve_gguf(model)
         projector_path = (
             resolve_gguf(projector) if projector and projector != "(none)" else None
         )
+        lora_path = resolve_gguf(lora, "LLM_loras") if lora and lora != "(none)" else None
 
         content = [{"type": "text", "text": prompt}]
         if images is not None:
@@ -512,6 +551,8 @@ class LlamacppGenerate:
             projector_path,
             unload_model=resolve_saved_unload_model(unload_model, keep_alive),
             draft_tokens=draft_tokens,
+            lora_path=lora_path,
+            lora_strength=lora_strength,
         ) as server:
             response = server.generate(
                 messages,

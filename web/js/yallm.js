@@ -24,7 +24,10 @@ const legacyLlamaCaptionWidgets = [
   "temperature", "max_tokens", "n_ctx", "n_gpu_layers", "unload_model",
   "thinking", "keep_reason", "keep_alive", "draft_tokens",
 ];
-const llamaGenerateWidgets = groupedLegacyLlamaGenerateWidgets.filter((name) => name !== "keep_alive");
+const llamaGenerateWidgets = [
+  ...groupedLegacyLlamaGenerateWidgets.filter((name) => name !== "keep_alive"),
+  "lora", "lora_strength",
+];
 const llamaCaptionWidgets = legacyLlamaCaptionWidgets
   .filter((name) => name !== "unload_model")
   .map((name) => name === "keep_alive" ? "unload_model" : name);
@@ -91,7 +94,8 @@ const fetchModelChoices = async (url, isLlamaCpp) => {
     const choices = isLlamaCpp
       ? await postJSON("/yallm/get_llamacpp_models")
       : { models: await postJSON("/yallm/get_ollama_models", { url }), projectors: [] };
-    if (!isStringList(choices?.models) || !isStringList(choices?.projectors)) {
+    if (!isStringList(choices?.models) || !isStringList(choices?.projectors) ||
+        (choices.loras !== undefined && !isStringList(choices.loras))) {
       throw new Error("Invalid model list");
     }
     return choices;
@@ -133,7 +137,9 @@ app.registerExtension({
           this.widgets = [...this.widgets].sort((a, b) => order(a) - order(b));
         }
         const urlWidget = this.widgets.find((w) => w.name === "url");
-        const dropdowns = this.widgets.filter((w) => modelWidgetNames.has(w.name) || (isLlamaCpp && w.name === "projector"));
+        const dropdowns = this.widgets.filter((w) =>
+          modelWidgetNames.has(w.name) || (isLlamaCpp && (w.name === "projector" || w.name === "lora"))
+        );
         if (!isLlamaCpp && (!urlWidget || !dropdowns.length)) return result;
 
         let revision = 0;
@@ -153,6 +159,8 @@ app.registerExtension({
                 values = Object.hasOwn(nodeData.input?.required ?? {}, widget.name)
                   ? choices.projectors.filter((projector) => projector !== "(none)")
                   : choices.projectors;
+              } else if (widget.name === "lora") {
+                values = choices.loras ?? lastChoices.get(widget);
               } else if (isLlamaCpp && widget.name === "model2") {
                 values = ["(same as model1)", ...values];
               }

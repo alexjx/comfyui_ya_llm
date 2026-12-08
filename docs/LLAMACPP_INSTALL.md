@@ -25,6 +25,8 @@ Ya LLM starts the upstream `llama-server` executable on a temporary localhost po
 
 The Linux CUDA build tested here was [b12774](https://github.com/ggml-org/llama.cpp/releases/tag/b12774), the commit shipped as [v1.1.0](https://github.com/ggml-org/llama.cpp/releases/tag/v1.1.0). For that build, use the Ubuntu x64 CUDA 12.8 server and matching CUDA runtime archives on the b12774 release page.
 
+Qwen4 GGUFs require a build that supports the `qwen4` tokenizer. Qwen4 text, vision, and GGUF LoRA loading were tested with [b13068](https://github.com/ggml-org/llama.cpp/releases/tag/b13068).
+
 ## Diagnose a failed run
 
 ComfyUI reports the server's exit code and recent logs when startup or generation fails. If those logs report a GPU allocation failure, try fewer GPU layers or a smaller context. If a matching text model loads but vision fails, check that the projector belongs to the same model release and that the server version supports it.

@@ -119,25 +119,34 @@ test('removed nodes ignore pending responses and stop refreshing', async () => {
 test('llama.cpp refresh restores workflow selections and ignores stale replies', async () => {
   const model = combo('model', 'initial.gguf');
   const projector = combo('projector', '(none)');
-  const { node, requests, extension } = await setup('yaLlamacppGenerate', { widgets: [model, projector] });
+  const lora = combo('lora', '(none)');
+  const { node, requests, extension } = await setup('yaLlamacppGenerate', { widgets: [model, projector, lora] });
   assert.equal(requests[0]?.path, '/yallm/get_llamacpp_models');
   assert.equal(requests[0].method, 'POST');
   model.value = 'restored.gguf';
   projector.value = 'mmproj-restored.gguf';
+  lora.value = 'restored-lora.gguf';
   node.onConfigure();
-  requests[1].finish({ models: ['initial.gguf', 'restored.gguf'], projectors: ['(none)', 'mmproj-restored.gguf'] });
+  requests[1].finish({
+    models: ['initial.gguf', 'restored.gguf'],
+    projectors: ['(none)', 'mmproj-restored.gguf'],
+    loras: ['(none)', 'restored-lora.gguf'],
+  });
   requests[0].finish({ models: ['outdated.gguf'], projectors: ['(none)'] });
   await flush();
   assert.equal(model.value, 'restored.gguf');
   assert.equal(projector.value, 'mmproj-restored.gguf');
+  assert.equal(lora.value, 'restored-lora.gguf');
 
   model.options.values = ['initial.gguf'];
   projector.options.values = ['(none)'];
+  lora.options.values = ['(none)'];
   const failed = extension.refreshComboInNodes();
   requests[2].finish({ models: [], projectors: 'invalid' });
   await failed;
   assert.deepEqual([...model.options.values], ['initial.gguf', 'restored.gguf']);
   assert.deepEqual([...projector.options.values], ['(none)', 'mmproj-restored.gguf']);
+  assert.deepEqual([...lora.options.values], ['(none)', 'restored-lora.gguf']);
   assert.equal(model.value, 'restored.gguf');
   assert.equal(projector.value, 'mmproj-restored.gguf');
 });
@@ -148,13 +157,13 @@ test('Llamacpp Generate groups related widgets and migrates its old positional r
     'n_ctx', 'n_gpu_layers', 'unload_model', 'projector', 'thinking', 'keep_reason',
     'format', 'keep_alive', 'draft_tokens',
   ];
-  const widgets = oldOrder.filter(name => name !== 'keep_alive').map(name => combo(name));
+  const widgets = [...oldOrder.filter(name => name !== 'keep_alive'), 'lora', 'lora_strength'].map(name => combo(name));
   const { node, nodeData, requests } = await setup('yaLlamacppGenerate', { widgets });
   const grouped = [
     'prompt', 'model', 'projector',
     'seed', 'control_after_generate', 'temperature', 'max_tokens',
     'thinking', 'keep_reason', 'format',
-    'n_ctx', 'n_gpu_layers', 'draft_tokens', 'unload_model',
+    'n_ctx', 'n_gpu_layers', 'draft_tokens', 'unload_model', 'lora', 'lora_strength',
   ];
   assert.deepEqual([...nodeData.fallbackWidgetsValuesNames], grouped);
   assert.deepEqual(Array.from(node.widgets, widget => widget.name), grouped);
@@ -166,6 +175,10 @@ test('Llamacpp Generate groups related widgets and migrates its old positional r
   node.configure({ widgets_values: grouped.map(name => name === 'unload_model' ? 12 : saved[name]) });
   assert.equal(node.configured.widgets_values_named.unload_model, true);
   assert.equal(Object.hasOwn(node.configured.widgets_values_named, 'keep_alive'), false);
+  const withAdapter = { ...saved, lora: 'adapter.gguf', lora_strength: 1.8 };
+  node.configure({ widgets_values: grouped.map(name => withAdapter[name]) });
+  assert.equal(node.configured.widgets_values_named.lora, 'adapter.gguf');
+  assert.equal(node.configured.widgets_values_named.lora_strength, 1.8);
   requests[0].finish({ models: ['saved'], projectors: ['saved'] });
   await flush();
 });
